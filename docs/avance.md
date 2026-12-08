@@ -31,6 +31,7 @@ base fija: recibe todo y lo pasa a la PC por USB. **SRI** lo junta, grafica y pr
 | 20. Reporte cada 10 s | 17 nov | sri6; alcance medido ~250 m |
 | 21. Actualización en vivo | 18 nov | Reporte binario adaptativo (sri7); pantalla de FARO |
 | 22. Cualquier nodo sin reconfigurar | 19-20 nov | Conexión automática y papel del nodo (sri8) |
+| 23. Placa del nodo de campo | 8 dic | Rev C: 56 × 48 mm, botón accionador, ~US$ 66 por nodo en lote de 5 |
 
 ---
 
@@ -108,6 +109,17 @@ base fija: recibe todo y lo pasa a la PC por USB. **SRI** lo junta, grafica y pr
 - **Recuperar un T1000-E colgado:** dejar que se descargue la pila; ya apagado, mantener el botón y conectar el
   cable hasta que aparezca la unidad `T1000-E`, y copiar el `.uf2`. Si no entra, programador SWD.
 
+## Etapa 23: placa del nodo de campo (8 dic)
+
+- Diseño en KiCad 9 del nodo de campo propio: ESP32-S3, LoRa RFM95W 915 MHz, GPS MAX-M10S, acelerómetro
+  (±32 g), TMP102, carga por USB-C y pila LiPo. Placa de 75 × 55 mm, 4 capas, ruteada con Freerouting.
+- Rev B: antena LoRa por SMA de borde (media onda, ~17 cm) con red de acople, protección de pila DW01A, acelerómetro
+  QMA6100P (el de RABANITO), logo SRI y fiduciales. ERC y DRC sin errores.
+- Rev C (optimización): LoRa E22-900M22S (SX1262, como FARO), GPS L76K, ESP32-S3-MINI-1, botón accionador
+  programable con conector para uno externo, todo por una cara. 56 × 48 mm (35 % menos) y US$ 20 de piezas por placa
+  (69 % menos); lote de 5 nodos ensamblados ~US$ 330. ERC y DRC sin errores. Detalle, pines y pendientes en
+  [hardware/nodo-campo](../hardware/nodo-campo/README.md).
+
 ---
 
 ## Resultados de las pruebas del detector (hasta el 10 nov)
@@ -128,4 +140,4 @@ Diferencia pico - reposo (algoritmo v2): promedio **14.93 g**, máxima **36.78 g
 - Medir alcance con FARO en alto o en una ventana.
 - Ajustar el detector para **caídas de personas** y probar con portador humano.
 - Guardar dif. mínima y calibración en la memoria del nodo.
-- Desarrollar el nodo de campo SRI propio (ESP32).
+- Nodo de campo propio: revisar la placa rev A, fabricarla y hacer la variante de firmware con sus pines.

@@ -20,3 +20,10 @@ empaquetar/build/
 empaquetar/dist/
 region/paquetes/
 data/clima/
+
+# KiCad: archivos locales del editor
+*.kicad_prl
+*-backups/
+fp-info-cache
+_autosave-*
+~*.lck
