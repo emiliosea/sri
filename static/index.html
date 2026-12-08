@@ -175,7 +175,7 @@
   .cbtn:disabled { opacity: .5; cursor: wait; }
   #bleList { margin: 4px 0 8px; border: 1px solid var(--line); max-height: 150px; overflow-y: auto; }
   #bleList:empty { display: none; }
-  .bledev { padding: 4px 6px; cursor: pointer; display: flex; justify-content: space-between; gap: 6px; }
+  .bledev { padding: 4px 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .bledev:hover { background: var(--bg-hover); }
   .bledev.sel { background: var(--blue-bg); color: var(--blue); }
   .bledev .addr { color: var(--fg-3); }
@@ -335,6 +335,7 @@
   #climaCard.aviso { border-color: var(--red); }
   #climaCard.aviso .chdr { background: var(--red); color: #fff; }
   #redBase { font-size: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #redRol { font-size: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
   #redBase code { font-size: 11px; max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
                   display: inline-block; vertical-align: middle; background: var(--bg-2); padding: 2px 6px; }
   .redAgregar { display: flex; gap: 6px; } .redAgregar input { flex: 1; font: inherit; padding: 3px 6px; }
@@ -535,10 +536,19 @@
     </div>
     <div class="rgroup">
       <div class="ritems ctabs">
+        <button id="tabAuto" data-mode="auto" title="El nodo que responda por USB y, si no hay, por Bluetooth">Automático</button>
         <button id="tabUsb" data-mode="serial">USB</button>
         <button id="tabBle" data-mode="ble">Bluetooth</button>
       </div>
       <div class="rlabel">Tipo</div>
+    </div>
+    <div class="rgroup" id="paneAuto" style="display:none">
+      <div class="ritems">
+        <button class="cbtn primary" id="autoConnect"
+                title="Prueba los puertos USB; si ninguno es un nodo MeshCore, busca por Bluetooth (el último usado o el de mejor señal)">Conectar automático</button>
+        <span class="sub" id="autoVia"></span>
+      </div>
+      <div class="rlabel">Automático (USB, luego Bluetooth)</div>
     </div>
     <div class="rgroup" id="paneUsb">
       <div class="ritems">
@@ -647,6 +657,7 @@
         </div>
       </div>
       <div id="redBase"></div>
+      <div id="redRol"></div>
       <div id="redCanal"></div>
       <div class="redAgregar">
         <input id="redCodigo" placeholder="meshcore://...  (código compartido desde otro nodo o desde la app MeshCore)">
@@ -1044,6 +1055,19 @@ function renderClima() {
 // ---------------------------------------------------------------------------
 let redInfo = null;
 const redMsg = (t, c = '') => { const e = document.getElementById('redMsg'); e.textContent = t; e.className = c; };
+document.getElementById('redRol').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-rol]');
+  if (!b || b.classList.contains('on')) return;
+  redMsg('Cambiando el papel del nodo...');
+  let r;
+  try {
+    r = await (await fetch('/api/rol', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                         body: JSON.stringify({ rol: b.dataset.rol }) })).json();
+  } catch (err) { r = { ok: false, error: 'Sin respuesta del servidor' }; }
+  redMsg(r.ok ? `Listo: ahora es ${b.textContent.toLowerCase()}.` : r.error || 'No se pudo', r.ok ? 'ok' : 'err');
+  await poll();
+  renderRed();
+});
 async function cargarRed() {
   try {
     redInfo = await (await fetch('/api/red')).json();
@@ -1075,11 +1099,26 @@ function renderRed() {
   if (redInfo && !redInfo.ok) {
     elBase.innerHTML = `<span class="err">${esc(redInfo.error || 'No disponible')}</span>`;
   } else {
-    elBase.innerHTML = base ? `Base: <b>${esc(base.long_name)}</b>` +
+    elBase.innerHTML = base ? `Nodo conectado a esta PC: <b>${esc(base.long_name)}</b>` +
       (redInfo && redInfo.codigo ? ` | código para compartir: <code title="${esc(redInfo.codigo)}">${esc(redInfo.codigo)}</code>
          <button class="cbtn" id="redCopiar">Copiar código</button>` : '') : '<span class="sub">Sin base conectada</span>';
     const cp = document.getElementById('redCopiar');
     if (cp) cp.onclick = () => { navigator.clipboard.writeText(redInfo.codigo); redMsg('Código copiado.', 'ok'); };
+  }
+  // Papel del nodo conectado (firmware sri8): base / campo / repetidor, sin reflashear
+  const elRol = document.getElementById('redRol');
+  const ROLES = { base: 'Base', campo: 'Nodo de campo', repetidor: 'Repetidor' };
+  const AYUDA = { base: 'recibe los reportes y alertas de los nodos de campo y los pasa a esta PC',
+                  campo: 'lo lleva la persona: manda su posición, batería, temperatura y aceleración por el canal SRI',
+                  repetidor: 'reenvía los mensajes de la red para llegar más lejos (no manda reportes propios)' };
+  if (base && base.rol) {
+    elRol.innerHTML = `Papel de este nodo: ` + Object.keys(ROLES).map(r =>
+        `<button class="cbtn${base.rol === r ? ' on primary' : ''}" data-rol="${r}" title="${AYUDA[r]}">${ROLES[r]}</button>`).join(' ') +
+      ` <span class="sub">${AYUDA[base.rol] || ''}. Se guarda en el nodo.</span>`;
+  } else if (base) {
+    elRol.innerHTML = '<span class="sub">Papel del nodo: el firmware no permite cambiarlo (necesita v1.18.0-sri8 o más nuevo).</span>';
+  } else {
+    elRol.innerHTML = '';
   }
   const canal = document.getElementById('redCanal');
   if (redInfo && redInfo.ok && document.activeElement !== document.getElementById('redFrase')) {
@@ -2835,13 +2874,19 @@ let connTab = 'serial';
 
 function showTab(mode) {
   connTab = mode;
+  $('tabAuto').classList.toggle('on', mode === 'auto');
   $('tabUsb').classList.toggle('on', mode === 'serial');
   $('tabBle').classList.toggle('on', mode === 'ble');
+  $('paneAuto').style.display = mode === 'auto' ? '' : 'none';
   $('paneUsb').style.display = mode === 'serial' ? '' : 'none';
   $('paneBle').style.display = mode === 'ble' ? '' : 'none';
+  // al abrir Bluetooth se buscan nodos solos (una vez), para no tener que presionar "Buscar"
+  if (mode === 'ble' && !$('bleList').children.length && !$('bleScan').disabled) $('bleScan').click();
 }
+$('tabAuto').onclick = () => showTab('auto');
 $('tabUsb').onclick = () => showTab('serial');
 $('tabBle').onclick = () => showTab('ble');
+$('autoConnect').onclick = () => connect('auto', null);
 
 function connMsg(text, cls = '') { $('connMsg').textContent = text; $('connMsg').className = cls; }
 
@@ -2906,11 +2951,13 @@ async function loadConnection(selectTab = false) {
     const c = await (await fetch('/api/connection')).json();
     marcarModoConexion(c.mode);
     if (c.real) conexionReal = c.real;
-    const label = c.mode === 'ble' ? `Bluetooth (${c.target})`
+    const label = c.mode === 'auto' ? `Automático${c.via ? ' · ' + c.via : ' (buscando)'}`
+                : c.mode === 'ble' ? `Bluetooth (${c.target})`
                 : c.mode === 'serial' ? `USB (${c.target || 'autodetectar'})`
                 : c.mode === 'demo' ? 'Demo' : '--';
     $('connSummary').textContent = label;
-    if (selectTab && (c.mode === 'ble' || c.mode === 'serial')) showTab(c.mode);
+    if (selectTab && (c.mode === 'ble' || c.mode === 'serial' || c.mode === 'auto')) showTab(c.mode);
+    $('autoVia').textContent = c.mode === 'auto' ? (c.via ? `Conectado por ${c.via}` : 'Buscando nodo...') : '';
     if (c.mode === 'ble' && c.target) $('bleAddr').value = c.target;
     if (c.mode === 'serial' && c.target) await loadPorts(c.target);
   } catch (e) { $('connSummary').textContent = '--'; }
@@ -2943,15 +2990,18 @@ $('bleScan').onclick = async () => {
     const r = await (await fetch('/api/ble/scan')).json();
     if (!r.ok) { connMsg(r.error, 'err'); return; }
     $('bleList').innerHTML = r.devices.map(d =>
-      `<div class="bledev" data-addr="${esc(d.address)}"><span>${esc(d.name)}</span>
-         <span class="addr">${esc(d.address)}${d.rssi != null ? ' ' + d.rssi + ' dBm' : ''}</span></div>`).join('');
-    connMsg(r.devices.length ? `${r.devices.length} nodo(s) encontrado(s). Elige uno.`
+      `<div class="bledev" data-addr="${esc(d.address)}"><span>${esc(d.name.replace(/^MeshCore-/, ''))}</span>
+         <span class="addr">${esc(d.address)}${d.rssi != null ? ' · ' + d.rssi + ' dBm' : ''}</span>
+         <button class="cbtn primary" data-conectar="${esc(d.address)}">Conectar</button></div>`).join('');
+    connMsg(r.devices.length ? `${r.devices.length} nodo(s) encontrado(s). Presiona Conectar en el que quieras.`
                              : 'No se encontró ningún nodo. ¿Está encendido, cerca y sin USB conectado?',
             r.devices.length ? 'ok' : 'err');
   } catch (e) { connMsg('No hay respuesta del servidor.', 'err'); }
   finally { btn.disabled = false; }
 };
 $('bleList').onclick = e => {
+  const b = e.target.closest('button[data-conectar]');
+  if (b) { $('bleAddr').value = b.dataset.conectar; connect('ble', b.dataset.conectar); return; }
   const d = e.target.closest('.bledev');
   if (!d) return;
   document.querySelectorAll('.bledev').forEach(x => x.classList.toggle('sel', x === d));
@@ -2962,6 +3012,7 @@ async function connect(mode, target) {
   const btns = [$('usbConnect'), $('bleConnect'), $('modoReal'), $('modoDemo')];
   btns.forEach(b => b.disabled = true);
   connMsg(mode === 'demo' ? 'Cambiando a modo demo...'
+          : mode === 'auto' ? 'Buscando el nodo por USB y por Bluetooth... (por Bluetooth tarda ~30 s)'
           : `Cambiando a ${mode === 'ble' ? 'Bluetooth' : 'USB'}... (por Bluetooth tarda ~30 s)`);
   try {
     const r = await (await fetch('/api/connect', { method: 'POST',
@@ -2992,6 +3043,7 @@ $('bleConnect').onclick = () => {
 showTab('serial');
 aplicarDev();
 loadConnection(true);
+setInterval(() => loadConnection(), 5000);   // en automático: mostrar por dónde quedó conectado
 
 // ---------------------------------------------------------------------------
 // Pestaña "Gráfica": aceleración en vivo (canvas, sin librerías)

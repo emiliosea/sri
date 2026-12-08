@@ -779,11 +779,16 @@ def make_source(mode, target):
     if FIRMWARE == "meshcore":
         from meshcore_source import MeshCoreSource
         track = lambda ns: last_seen.update(track_uptime(ns))  # noqa: E731
-        src = MeshCoreSource(state, track, ble=target) if mode == "ble" else \
-            MeshCoreSource(state, track, dev_path=target)
+        if mode == "auto":                     # el nodo que responda por USB y, si no hay, por Bluetooth
+            src = MeshCoreSource(state, track, auto=True, ble_preferido=ultimo_ble())
+        elif mode == "ble":
+            src = MeshCoreSource(state, track, ble=target)
+        else:
+            src = MeshCoreSource(state, track, dev_path=target)
         src.on_impact = log_impact
         src.on_alerta_red = alerta_red
         src.on_cambio = avisar_cambio
+        src.on_ble = recordar_ble
         cal = load_calibration()
         if cal:
             src.calibration = cal_string(cal)
@@ -791,13 +796,41 @@ def make_source(mode, target):
     return MeshSource(ble=target) if mode == "ble" else MeshSource(dev_path=target)
 
 
+arranque_auto = [False]     # la conexión guardada es "automático"
+
+
+def ultimo_ble():
+    """Última dirección Bluetooth que funcionó (para probarla primero en modo automático)."""
+    import json
+    try:
+        with open(CONN_FILE) as f:
+            return (json.load(f) or {}).get("ultimo_ble")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def recordar_ble(addr):
+    """Guarda en connection.json la última dirección Bluetooth que funcionó."""
+    import json
+    try:
+        with open(CONN_FILE) as f:
+            d = json.load(f) or {}
+    except Exception:  # noqa: BLE001
+        d = {}
+    if addr and d.get("ultimo_ble") != addr:
+        d["ultimo_ble"] = addr
+        cfg.guardar_json(CONN_FILE, d)
+
+
 def save_connection(mode, target):
     """Guarda la conexión elegida; al pasar a demo se recuerda la última real para volver a ella."""
     datos = {"mode": mode, "target": target}
+    prev = load_connection() or {}
+    if prev.get("ultimo_ble"):
+        datos["ultimo_ble"] = prev["ultimo_ble"]
     if mode == "demo":
-        prev = load_connection() or {}
         real = prev.get("real") if prev.get("mode") == "demo" else ({"mode": prev["mode"], "target": prev.get("target")}
-                                                                    if prev.get("mode") in ("ble", "serial") else None)
+                                                                    if prev.get("mode") in ("ble", "serial", "auto") else None)
         if real:
             datos["real"] = real
     cfg.guardar_json(CONN_FILE, datos)
@@ -915,6 +948,19 @@ def api_en_vivo():
 
     return Response(eventos(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/rol", methods=["POST"])
+def api_rol():
+    """Papel del nodo conectado en la red: {"rol": "base" | "campo" | "repetidor"} (firmware sri8)."""
+    from flask import request
+    rol = (request.get_json(silent=True) or {}).get("rol")
+    if rol not in ("base", "campo", "repetidor"):
+        return jsonify({"ok": False, "error": "Papel no válido (base, campo o repetidor)"}), 400
+    if not hasattr(source, "poner_rol"):
+        return jsonify({"ok": False, "error": "Solo disponible con un nodo MeshCore"}), 400
+    r = source.poner_rol(rol)
+    return jsonify(r), (200 if r.get("ok") else 400)
 
 
 @app.route("/api/reporte", methods=["POST"])
@@ -1692,6 +1738,7 @@ def api_connection():
                     "target": getattr(source, "target", None),
                     "real": guardada.get("real") if guardada.get("mode") == "demo" else
                             ({"mode": guardada["mode"], "target": guardada.get("target")} if guardada.get("mode") else None),
+                    "via": getattr(source, "via", None),        # por dónde quedó conectado (USB / Bluetooth)
                     "switching": _switch_lock.locked()})
 
 
@@ -1778,12 +1825,14 @@ def api_connect():
     elif mode == "serial":
         if target and not re.fullmatch(r"/dev/tty[\w]+|/dev/serial/by-id/[\w.:\-]+", target):
             return jsonify({"ok": False, "error": "Puerto no válido"}), 400
+    elif mode == "auto":
+        target = None
     elif mode == "demo":
         target = None
         if not _dev_ok(request):
             return jsonify({"ok": False, "error": "La demo solo está disponible en modo desarrollador"}), 403
     else:
-        return jsonify({"ok": False, "error": "Modo no válido (usa 'ble', 'serial' o 'demo')"}), 400
+        return jsonify({"ok": False, "error": "Modo no válido (usa 'auto', 'ble', 'serial' o 'demo')"}), 400
     if not _switch_lock.acquire(blocking=False):
         return jsonify({"ok": False, "error": "Ya se está cambiando la conexión"}), 409
     try:
@@ -1843,10 +1892,14 @@ def main():
         if saved and saved["mode"] == "demo":
             # en vivo por defecto: la demo no se recuerda entre arranques, se vuelve a la última conexión real
             saved = saved.get("real")
+        if not saved and not con:
+            saved = {"mode": "auto", "target": None}  # sin nada configurado: el nodo que se encuentre
         if saved:
             print(f"Usando la última conexión guardada: {saved['mode']} {saved.get('target') or ''}", flush=True)
             if saved["mode"] == "ble":
                 args.ble = saved["target"]
+            elif saved["mode"] == "auto":
+                arranque_auto[0] = True
             else:
                 args.port = saved.get("target")
 
@@ -1860,7 +1913,7 @@ def main():
         global FIRMWARE
         FIRMWARE = "meshtastic" if args.meshtastic else "meshcore"
         state["firmware"] = FIRMWARE
-        state["mode"] = "ble" if args.ble else "serial"
+        state["mode"] = "auto" if arranque_auto[0] else "ble" if args.ble else "serial"
         source = make_source(state["mode"], args.ble or args.port)
         print(f"Firmware: {FIRMWARE}", flush=True)
 

@@ -1,5 +1,5 @@
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index f32ea67..da5ec5d 100644
+index f32ea67..9b70426 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
 @@ -1,4 +1,5 @@
@@ -27,7 +27,41 @@ index f32ea67..da5ec5d 100644
    if (_listener) {
      _listener->onChannelDataRecv(pkt, channel, data_type, data, data_len);
    }
-@@ -2431,6 +2437,206 @@ void MyMesh::loop() {
+@@ -978,6 +984,7 @@ void MyMesh::begin() {
+ 
+   // load persisted prefs
+   _store->loadPrefs(_prefs);
++  sriCargarRol();
+   sensors.node_lat = _prefs.node_lat;
+   sensors.node_lon = _prefs.node_lon;
+ 
+@@ -1853,10 +1860,13 @@ void MyMesh::handleCmdFrame(size_t len) {
+   } else if (cmd_frame[0] == CMD_GET_CUSTOM_VARS) {
+     out_frame[0] = RESP_CODE_CUSTOM_VARS;
+     char *dp = (char *)&out_frame[1];
++    // SRI: el papel del nodo va primero (la lista se corta a ~140 caracteres)
++    strcpy(dp, "rol:");
++    dp += 4;
++    strcpy(dp, sriNombreRol(_sri_rol));
++    dp = strchr(dp, 0);
+     for (int i = 0; i < sensors.getNumSettings() && dp - (char *)&out_frame[1] < 140; i++) {
+-      if (i > 0) {
+-        *dp++ = ',';
+-      }
++      *dp++ = ',';
+       strcpy(dp, sensors.getSettingName(i));
+       dp = strchr(dp, 0);
+       *dp++ = ':';
+@@ -1870,7 +1880,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     char *np = strchr(sp, ':'); // look for separator char
+     if (np) {
+       *np++ = 0; // modify 'cmd_frame', replace ':' with null
+-      bool success = sensors.setSettingValue(sp, np);
++      bool success = strcmp(sp, "rol") == 0 ? sriPonerRol(np) : sensors.setSettingValue(sp, np);
+       if (success) {
+         #if ENV_INCLUDE_GPS == 1
+         // Update node preferences for GPS settings
+@@ -2431,6 +2441,207 @@ void MyMesh::loop() {
      saveContacts();
      dirty_contacts_expiry = 0;
    }
@@ -134,6 +168,7 @@ index f32ea67..da5ec5d 100644
 +}
 +
 +void MyMesh::posicionSRI() {
++  if (_sri_rol != SRI_CAMPO) return;                  // la base y el repetidor no mandan reportes
 +  static unsigned long proxima = 0, ultimo_texto = 0;
 +  static uint8_t seq = 0;
 +  static bool texto_hecho = false;
@@ -234,7 +269,7 @@ index f32ea67..da5ec5d 100644
  }
  
  bool MyMesh::advert() {
-@@ -2452,3 +2658,83 @@ bool MyMesh::advert() {
+@@ -2452,3 +2663,118 @@ bool MyMesh::advert() {
  bool MyMesh::hasPendingWork() const {
    return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
  }
@@ -318,16 +353,57 @@ index f32ea67..da5ec5d 100644
 +  int p = (int)((mv - 3300L) * 100L / (4150 - 3300));
 +  return p < 0 ? 0 : (p > 100 ? 100 : p);
 +}
++
++// ---------------------------------------------------------------------------------------------
++// SRI: papel del nodo (base / campo / repetidor). Se guarda en las preferencias del nodo ("sri_rol") y se cambia
++// desde SRI con la variable "rol" (CMD_SET_CUSTOM_VAR), sin reflashear:
++//   base       recibe y pasa todo a la PC; no manda reportes (ni repite)
++//   campo      manda su reporte por el canal "SRI" (posicionSRI); no repite
++//   repetidor  reenvía los paquetes de la red (modo "repeat" de MeshCore); no manda reportes
++// Las alertas de caída (alertaSRI) salen en cualquier papel. Sin papel guardado: "campo" si el nodo tiene
++// acelerómetro o GPS, "base" si no (p. ej. FARO).
++// ---------------------------------------------------------------------------------------------
++void MyMesh::sriCargarRol() {
++  char v[16] = "";
++  // ojo: getByKey escribe el 0 final en value[max_len], así que se le pasa un lugar menos que el tamaño
++  if (_prefs.getCustom()->getByKey("sri_rol", v, sizeof(v) - 1) && v[0]) {
++    _sri_rol = strcmp(v, "base") == 0 ? SRI_BASE : strcmp(v, "repetidor") == 0 ? SRI_REPETIDOR : SRI_CAMPO;
++  } else {
++    const char* r = sensors.getSettingByKey("resumen");
++    bool sensores = (r != NULL) || sensors.getSettingByKey("gps") != NULL;
++    _sri_rol = sensores ? SRI_CAMPO : SRI_BASE;
++  }
++  _prefs.setRepeatEn(_sri_rol == SRI_REPETIDOR);
++}
++
++bool MyMesh::sriPonerRol(const char* nombre) {
++  uint8_t r;
++  if (strcmp(nombre, "base") == 0) r = SRI_BASE;
++  else if (strcmp(nombre, "campo") == 0) r = SRI_CAMPO;
++  else if (strcmp(nombre, "repetidor") == 0) r = SRI_REPETIDOR;
++  else return false;
++  _sri_rol = r;
++  _prefs.getCustom()->setByKey("sri_rol", sriNombreRol(r));
++  _prefs.setRepeatEn(r == SRI_REPETIDOR);           // el repetidor usa el modo "repeat" de MeshCore
++  savePrefs();
++  return true;
++}
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 944790d..c8b6281 100644
+index 944790d..9bfd934 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
-@@ -233,6 +233,8 @@ private:
+@@ -233,6 +233,14 @@ private:
    void checkCLIRescueCmd();
    bool handleCommand(const char* text, uint32_t sender_timestamp, char* reply);
    void checkSerialInterface();
 +  void alertaSRI();     // SRI: manda por LoRa (canal "SRI") la alerta de caída/golpe del detector
 +  void posicionSRI();   // SRI: manda la posición GPS cada 4 min por el canal "SRI"
++  // SRI: papel del nodo en la red, guardado en sus preferencias ("sri_rol"); se cambia desde SRI sin reflashear
++  enum SriRol { SRI_BASE = 0, SRI_CAMPO = 1, SRI_REPETIDOR = 2 };
++  uint8_t _sri_rol = SRI_CAMPO;
++  void sriCargarRol();
++  bool sriPonerRol(const char* nombre);
++  static const char* sriNombreRol(uint8_t r) { return r == SRI_BASE ? "base" : r == SRI_REPETIDOR ? "repetidor" : "campo"; }
    bool isValidClientRepeatFreq(uint32_t f) const;
  
    // helpers, short-cuts
@@ -580,7 +656,7 @@ index ab2d77f..6720f88 100644
  
  void SSD1306Display::turnOff() {
 diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
-index 76e8e71..fbe9648 100644
+index 76e8e71..f2b7a73 100644
 --- a/variants/heltec_v4/platformio.ini
 +++ b/variants/heltec_v4/platformio.ini
 @@ -225,6 +225,23 @@ lib_deps =
@@ -593,7 +669,7 @@ index 76e8e71..fbe9648 100644
 +build_flags =
 +  ${env:heltec_v4_companion_radio_ble.build_flags}
 +  -D BLE_NO_PIN
-+  -D FIRMWARE_VERSION='"v1.18.0-sri5-ble"'
++  -D FIRMWARE_VERSION='"v1.18.0-sri8-ble"'
 +
 +[env:heltec_v4_companion_radio_usb_sri]
 +; SRI: FARO como base fija junto a la PC: companion por USB (cable), con el código de alertas SRI
@@ -602,20 +678,20 @@ index 76e8e71..fbe9648 100644
 +  ${env:heltec_v4_companion_radio_usb.build_flags}
 +  -D OFFLINE_QUEUE_SIZE=256
 +  -D SRI_PANTALLA_FIJA            ; pantalla siempre encendida (base fija con USB), brillo bajo
-+  -D FIRMWARE_VERSION='"v1.18.0-sri5"'
++  -D FIRMWARE_VERSION='"v1.18.0-sri8"'
 +
  [env:heltec_v4_companion_radio_wifi]
  extends = heltec_v4_oled
  build_flags =
 diff --git a/variants/t1000-e/platformio.ini b/variants/t1000-e/platformio.ini
-index 8456dc9..0ebb55c 100644
+index 8456dc9..9370323 100644
 --- a/variants/t1000-e/platformio.ini
 +++ b/variants/t1000-e/platformio.ini
 @@ -73,6 +73,7 @@ extends = t1000-e
  board_build.ldscript = boards/nrf52840_s140_v7_extrafs.ld
  board_upload.maximum_size = 708608
  build_flags = ${t1000-e.build_flags}
-+  -D FIRMWARE_VERSION='"v1.18.0-sri7"'   ; MeshCore + detección de caídas (acelerómetro)
++  -D FIRMWARE_VERSION='"v1.18.0-sri8"'   ; MeshCore + detección de caídas (acelerómetro)
    -I examples/companion_radio/ui-orig
    -D MAX_CONTACTS=350
    -D MAX_GROUP_CHANNELS=40
@@ -623,7 +699,7 @@ index 8456dc9..0ebb55c 100644
  board_build.ldscript = boards/nrf52840_s140_v7_extrafs.ld
  board_upload.maximum_size = 708608
  build_flags = ${t1000-e.build_flags}
-+  -D FIRMWARE_VERSION='"v1.18.0-sri7-ble"'   ; MeshCore + detección de caídas, por Bluetooth
++  -D FIRMWARE_VERSION='"v1.18.0-sri8-ble"'   ; MeshCore + detección de caídas, por Bluetooth
 +  -D BLE_NO_PIN                                  ; datos por Bluetooth sin PIN (Linux/BlueZ)
    -I examples/companion_radio/ui-orig
    -D MAX_CONTACTS=350

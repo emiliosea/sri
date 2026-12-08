@@ -28,6 +28,9 @@ def battery_pct(mv):
     return max(0, min(100, round((mv - 3300) / (4150 - 3300) * 100)))
 
 
+BLE_SERVICIO = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"   # Nordic UART, el servicio de MeshCore por Bluetooth
+
+
 def num_from_key(pubkey_hex):
     """Número de nodo a partir de los primeros 4 bytes de la llave pública."""
     return int(pubkey_hex[:8], 16)
@@ -63,11 +66,16 @@ def texto_potencia(modelo, ajuste, maximo):
 class MeshCoreSource:
     """Conexión real a un nodo MeshCore (companion USB o BLE)."""
 
-    def __init__(self, state, track, dev_path=None, ble=None):
+    def __init__(self, state, track, dev_path=None, ble=None, auto=False, ble_preferido=None):
         self.state = state          # dict compartido con el servidor (conectado, error, ...)
         self.track = track          # función del servidor que agrega uptime_at / last_pos
         self.dev_path = dev_path
         self.ble = ble
+        self.auto = auto            # automático: el nodo que responda por USB y, si no hay, por Bluetooth
+        self.ble_preferido = ble_preferido   # en automático: probar primero este (el último que funcionó)
+        self.ble_actual = None      # dirección Bluetooth en uso (fija o encontrada en automático)
+        self.via = None             # por dónde quedó conectado: "USB /dev/ttyACM0" o "Bluetooth AA:BB:.."
+        self.on_ble = None          # se llama con la dirección Bluetooth que funcionó (para recordarla)
         self.mc = None
         self.loop = None
         self._lock = threading.Lock()
@@ -94,11 +102,11 @@ class MeshCoreSource:
     # ---------------- datos de conexión ----------------
     @property
     def mode(self):
-        return "ble" if self.ble else "serial"
+        return "auto" if self.auto else "ble" if self.ble else "serial"
 
     @property
     def target(self):
-        return self.ble or self.dev_path
+        return None if self.auto else (self.ble or self.dev_path)
 
     def stop(self):
         self._stop.set()
@@ -131,10 +139,11 @@ class MeshCoreSource:
         tanto el nodo no se anuncia y no se le puede volver a conectar.
         """
         import re
-        if self.ble and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", self.ble):
+        dir_ble = self.ble or self.ble_actual
+        if dir_ble and re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", dir_ble):
             try:
                 p = await asyncio.create_subprocess_exec(
-                    "bluetoothctl", "disconnect", self.ble,
+                    "bluetoothctl", "disconnect", dir_ble,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 await asyncio.wait_for(p.wait(), 8)
                 await asyncio.sleep(1)
@@ -143,42 +152,87 @@ class MeshCoreSource:
 
     async def _connect(self):
         from meshcore import MeshCore
+        mc = None
         if self.ble:
             await self._ble_cleanup()
             mc = await MeshCore.create_ble(self.ble, default_timeout=CMD_TIMEOUT)
+            self.ble_actual, self.via = self.ble, f"Bluetooth {self.ble}"
+            if self.on_ble:
+                try:
+                    self.on_ble(self.ble)
+                except Exception:  # noqa: BLE001
+                    pass
+        elif self.dev_path:
+            mc = await MeshCore.create_serial(self.dev_path, 115200, default_timeout=CMD_TIMEOUT)
+            self.via = f"USB {self.dev_path}"
         else:
-            if self.dev_path:
-                mc = await MeshCore.create_serial(self.dev_path, 115200, default_timeout=CMD_TIMEOUT)
-            else:
-                # Autodetectar: puede haber varios equipos por USB (p. ej. FARO, la base, y RABANITO cargando, cuyo
-                # firmware Bluetooth no habla por el cable). Se prueba cada puerto; se queda el primero que responde
-                # como MeshCore, empezando por el último que funcionó.
-                ports = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
-                if not ports:
-                    raise FileNotFoundError("ningún puerto USB")
-                if self._puerto_ok in ports:
-                    ports.remove(self._puerto_ok)
-                    ports.insert(0, self._puerto_ok)
-                mc = None
-                for port in ports:
-                    try:
-                        mc = await asyncio.wait_for(
-                            MeshCore.create_serial(port, 115200, default_timeout=CMD_TIMEOUT), 8)
-                    except Exception:  # noqa: BLE001
-                        mc = None
-                    if mc is not None and mc.is_connected and mc.self_info:
-                        self._puerto_ok = port
-                        print(f"Nodo MeshCore encontrado en {port}", flush=True)
-                        break
-                    if mc is not None:
-                        try:
-                            await mc.disconnect()
-                        except Exception:  # noqa: BLE001
-                            pass
-                    mc = None
+            mc = await self._usb_auto()
+            if mc is None and self.auto:
+                mc = await self._ble_auto()
+            elif mc is None and not glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"):
+                raise FileNotFoundError("ningún puerto USB")
         if mc is None or not mc.is_connected:
+            if self.auto:
+                raise ConnectionError("no se encontró ningún nodo MeshCore por USB ni por Bluetooth")
             raise ConnectionError("el nodo no respondió al protocolo MeshCore")
         return mc
+
+    async def _usb_auto(self):
+        """Prueba cada puerto USB; devuelve el primero que responde como MeshCore (o None). Puede haber varios equipos
+        (p. ej. FARO, la base, y RABANITO cargando, cuyo firmware Bluetooth no habla por el cable)."""
+        from meshcore import MeshCore
+        ports = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+        if self._puerto_ok in ports:
+            ports.remove(self._puerto_ok)
+            ports.insert(0, self._puerto_ok)
+        for port in ports:
+            try:
+                mc = await asyncio.wait_for(MeshCore.create_serial(port, 115200, default_timeout=CMD_TIMEOUT), 8)
+            except Exception:  # noqa: BLE001
+                mc = None
+            if mc is not None and mc.is_connected and mc.self_info:
+                self._puerto_ok, self.via, self.ble_actual = port, f"USB {port}", None
+                print(f"Nodo MeshCore encontrado en {port}", flush=True)
+                return mc
+            if mc is not None:
+                try:
+                    await mc.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+        return None
+
+    async def _ble_auto(self):
+        """Busca nodos MeshCore por Bluetooth (~6 s) y se conecta al último usado o al de mejor señal."""
+        from bleak import BleakScanner
+        from meshcore import MeshCore
+        try:
+            vistos = await BleakScanner.discover(timeout=6, return_adv=True, service_uuids=[BLE_SERVICIO])
+        except Exception as e:  # noqa: BLE001
+            print("No se pudo buscar por Bluetooth:", e, flush=True)
+            return None
+        lista = sorted(vistos.values(), key=lambda da: -(da[1].rssi or -999))
+        dirs = [d.address for d, _ in lista]
+        if self.ble_preferido in dirs:
+            dirs.remove(self.ble_preferido)
+            dirs.insert(0, self.ble_preferido)
+        for addr in dirs:
+            self.ble_actual = addr
+            await self._ble_cleanup()
+            try:
+                mc = await asyncio.wait_for(MeshCore.create_ble(addr, default_timeout=CMD_TIMEOUT), 30)
+            except Exception:  # noqa: BLE001
+                mc = None
+            if mc is not None and mc.is_connected:
+                self.via, self.ble_preferido = f"Bluetooth {addr}", addr
+                print(f"Nodo MeshCore encontrado por Bluetooth: {addr}", flush=True)
+                if self.on_ble:
+                    try:
+                        self.on_ble(addr)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return mc
+        self.ble_actual = None
+        return None
 
     async def _cmd(self, coro):
         """Ejecuta un comando y devuelve el payload, o None si falla."""
@@ -549,6 +603,15 @@ class MeshCoreSource:
             return {"nodo": "actualizado"}
         return {"nodo": "sin respuesta"}
 
+    def poner_rol(self, rol):
+        """Cambia el papel del nodo conectado (base / campo / repetidor); se guarda en el nodo (firmware sri8)."""
+        if (self._cache.get("custom") or {}).get("rol") is None:
+            return {"ok": False, "error": "El firmware del nodo no tiene papeles (necesita v1.18.0-sri8 o más nuevo)"}
+        r = self.impact_cmd("rol", rol)
+        if r.get("ok"):
+            print(f"Papel del nodo cambiado a {rol}", flush=True)
+        return r
+
     def impact_cmd(self, name, value, timeout=8):
         """Cambia una variable del detector (borrar alarma, umbral)."""
         if self.mc is None or self.loop is None:
@@ -625,6 +688,7 @@ class MeshCoreSource:
         with self._lock:
             s, contacts, dev = self._cache["self"], list(self._cache["contacts"]), self._cache["device"]
             gps = (self._cache.get("custom") or {}).get("gps")
+            rol = (self._cache.get("custom") or {}).get("rol")      # papel en la red (firmware sri8)
         if not s or not self.state.get("connected"):
             return []
         me = s["info"]
@@ -643,6 +707,7 @@ class MeshCoreSource:
             "temp_chip": (s["temps"][0] if s["temps"] and chip else None),
             "impact": self._impact,
             "gps_on": None if gps is None else gps == "1",     # False = GPS apagado en el nodo
+            "rol": rol,
         }]
         for ct in contacts:
             key = ct.get("public_key", "")
@@ -721,6 +786,8 @@ class MeshCoreSource:
         return {"ok": True, "groups": [
             ["Identificación", [
                 ["Nombre", me.get("name")],
+                ["Papel en la red", {"base": "Base (recibe y pasa todo a la PC)", "campo": "Nodo de campo (manda sus reportes)",
+                                     "repetidor": "Repetidor (reenvía)"}.get(custom.get("rol"), custom.get("rol"))],
                 ["ID (inicio de la llave)", key[:12]],
                 ["Llave pública (identidad única)", key, True],
                 ["Hardware", dev.get("model")],
@@ -745,7 +812,7 @@ class MeshCoreSource:
                 ["Potencia TX", texto_potencia(dev.get("model"), me.get("tx_power"), me.get("max_tx_power"))],
             ]],
             ["Conexión", [
-                ["Puerto", f"Bluetooth {self.ble}" if self.ble else (self.dev_path or (f"USB {self._puerto_ok} (autodetectado)" if self._puerto_ok else "USB (autodetectado)"))],
+                ["Puerto", (self.via or "--") + (" (automático)" if self.auto or not (self.ble or self.dev_path) else "")],
                 ["Contactos", len(self._cache["contacts"])],
             ]],
         ]}
